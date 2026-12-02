@@ -56,12 +56,29 @@ jobs:
 
       # ---------- 第 1 次采样 ----------
       - name: 采样 #1
+        id: s1
         continue-on-error: true
         env:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
         run: python sentinel.py
+
+      # ---------- 外部心跳 ----------
+      # 只在「真的查到结果」时 ping。这样 healthchecks 变红有两种含义：
+      #   ① 整条链路断了（云端 cron / dispatch / runner 任一处）
+      #   ② 链路活着但接口查不通（IP 又被封）
+      # 绝不能在查询失败时也 ping —— 那正是 11 月静默 2678 轮的成因。
+      - name: 外部心跳
+        if: steps.s1.outcome == 'success'
+        run: |
+          if [ -z "${{ secrets.HC_PING_URL }}" ]; then
+            echo "未配置 HC_PING_URL，跳过"
+            exit 0
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 "${{ secrets.HC_PING_URL }}")
+          echo "healthchecks ping -> $code"
+          [ "$code" = "200" ] || exit 1
 
       # ---------- 抖动 ----------
       # 仅 schedule 兜底走双采样；云端 dispatch 已经是 3 分钟一次，
