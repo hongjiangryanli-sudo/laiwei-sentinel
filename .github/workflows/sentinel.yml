@@ -35,6 +35,17 @@ jobs:
       - name: 安装依赖
         run: pip install --quiet requests
 
+      # ---------- 阳性对照 ----------
+      # 换任何新出口都必须先确认「数据没被降级」。HAN 常年返回 {}，
+      # 拿它验证等于没验证 —— 必须找一家真的有位的店（NOVA）做对照。
+      - name: 阳性对照 NOVA（仅手动触发）
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          STORE_ID: "197793293273157924"
+          STORE_NAME: "NOVA"
+        run: python sentinel.py --status
+
+
       # ---------- 第 1 次采样 ----------
       - name: 采样 #1
         continue-on-error: true
