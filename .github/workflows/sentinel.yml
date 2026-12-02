@@ -4,12 +4,20 @@ name: HAN Sentinel
 #   UTC 00:00–15:59  ==  北京 08:00–23:59
 #   UTC 16:00–23:59  ==  北京 00:00–07:59  → 不跑
 #
-# GitHub 的 schedule 最小粒度就是 5 分钟，写 */3 不会生效（会被静默忽略）。
-# 所以用「5 分钟一次 job + job 内采样 2 次」把有效间隔压到 ~2.5 分钟。
+# GitHub 的 schedule 最小粒度是 5 分钟，且实测会延迟甚至丢轮，
+# 所以主通道改为「云端 cron 每 3 分钟调 API 触发 workflow_dispatch」，
+# 内置 schedule 降级成 15 分钟一次的兜底。
 on:
+  # 兜底：万一云端触发器挂了，还有一层低频保险
   schedule:
-    - cron: "*/5 0-15 * * *"
-  workflow_dispatch:            # 手动触发，方便首次验证
+    - cron: "*/15 0-15 * * *"
+  # 主通道：云端 cron 每 3 分钟 dispatch 一次
+  workflow_dispatch:
+    inputs:
+      positive_control:
+        description: "是否跑 NOVA 阳性对照（换出口后才需要）"
+        required: false
+        default: "false"
 
 # 串行执行，避免两次运行同时改 state.json 撞车
 concurrency:
@@ -38,8 +46,8 @@ jobs:
       # ---------- 阳性对照 ----------
       # 换任何新出口都必须先确认「数据没被降级」。HAN 常年返回 {}，
       # 拿它验证等于没验证 —— 必须找一家真的有位的店（NOVA）做对照。
-      - name: 阳性对照 NOVA（仅手动触发）
-        if: github.event_name == 'workflow_dispatch'
+      - name: 阳性对照 NOVA（按需）
+        if: github.event_name == 'workflow_dispatch' && inputs.positive_control == 'true'
         env:
           STORE_ID: "197793293273157924"
           STORE_NAME: "NOVA"
@@ -56,13 +64,15 @@ jobs:
         run: python sentinel.py
 
       # ---------- 抖动 ----------
-      # GitHub 的 cron 本身就有 0–15 分钟延迟，这里再加一段随机等待，
-      # 让请求落在不规则的时间点上，避免形成机械的整点节奏。
+      # 仅 schedule 兜底走双采样；云端 dispatch 已经是 3 分钟一次，
+      # 再叠双采样会变成 1.5 分钟一次，没必要。
       - name: 随机抖动
+        if: github.event_name == 'schedule'
         run: sleep $((RANDOM % 60 + 90))
 
       # ---------- 第 2 次采样 ----------
       - name: 采样 #2
+        if: github.event_name == 'schedule'
         env:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
