@@ -339,11 +339,17 @@ def cmd_run(dry_run: bool) -> int:
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        stream=sys.stdout,
-    )
+    # runner 的系统时间是 UTC，日志统一按北京时间打印，跟 state.json 里的时间戳对齐
+    class _BJFormatter(logging.Formatter):
+        def formatTime(self, record, datefmt=None):      # noqa: N802
+            return datetime.fromtimestamp(record.created, BJ).strftime(
+                datefmt or "%Y-%m-%d %H:%M:%S"
+            )
+
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(_BJFormatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+
     ap = argparse.ArgumentParser(description="来位哨兵（GitHub Actions 版）")
     ap.add_argument("--status", action="store_true", help="只查询并打印，不改状态、不发信")
     ap.add_argument("--test-mail", action="store_true", help="发一封测试邮件")
