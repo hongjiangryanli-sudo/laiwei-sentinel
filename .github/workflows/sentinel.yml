@@ -1,0 +1,76 @@
+name: HAN Sentinel
+
+# 只在北京时间 08:00–24:00 跑。cron 用 UTC：
+#   UTC 00:00–15:59  ==  北京 08:00–23:59
+#   UTC 16:00–23:59  ==  北京 00:00–07:59  → 不跑
+#
+# GitHub 的 schedule 最小粒度就是 5 分钟，写 */3 不会生效（会被静默忽略）。
+# 所以用「5 分钟一次 job + job 内采样 2 次」把有效间隔压到 ~2.5 分钟。
+on:
+  schedule:
+    - cron: "*/5 0-15 * * *"
+  workflow_dispatch:            # 手动触发，方便首次验证
+
+# 串行执行，避免两次运行同时改 state.json 撞车
+concurrency:
+  group: han-sentinel
+  cancel-in-progress: false
+
+permissions:
+  contents: write               # 需要提交 state.json
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: pip install --quiet requests
+
+      # ---------- 第 1 次采样 ----------
+      - name: 采样 #1
+        continue-on-error: true
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python sentinel.py
+
+      # ---------- 抖动 ----------
+      # GitHub 的 cron 本身就有 0–15 分钟延迟，这里再加一段随机等待，
+      # 让请求落在不规则的时间点上，避免形成机械的整点节奏。
+      - name: 随机抖动
+        run: sleep $((RANDOM % 60 + 90))
+
+      # ---------- 第 2 次采样 ----------
+      - name: 采样 #2
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python sentinel.py
+
+      # ---------- 落盘状态 ----------
+      # 只有 state.json 真的变了才提交（放号/关闭/跨天心跳），
+      # 平时不产生提交，仓库不会被撑大。
+      - name: 提交状态
+        if: always()
+        run: |
+          git config user.name  "han-sentinel-bot"
+          git config user.email "han-sentinel@users.noreply.github.com"
+          git add state.json
+          if git diff --cached --quiet; then
+            echo "状态无变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "state: $(date -u +%FT%TZ)"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+          git push
