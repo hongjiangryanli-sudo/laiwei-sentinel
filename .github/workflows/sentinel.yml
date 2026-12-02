@@ -18,6 +18,10 @@ on:
         description: "是否跑 NOVA 阳性对照（换出口后才需要）"
         required: false
         default: "false"
+      test_mail:
+        description: "发送测试邮件验证 SMTP 通道"
+        required: false
+        default: "false"
 
 # 串行执行，避免两次运行同时改 state.json 撞车
 concurrency:
@@ -54,6 +58,14 @@ jobs:
         run: python sentinel.py --status
 
 
+      - name: 测试邮件
+        if: github.event_name == 'workflow_dispatch' && inputs.test_mail == 'true'
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python sentinel.py --test-mail
+
       # ---------- 第 1 次采样 ----------
       - name: 采样 #1
         id: s1
@@ -71,13 +83,13 @@ jobs:
       # 绝不能在查询失败时也 ping —— 那正是 11 月静默 2678 轮的成因。
       - name: 外部心跳
         if: steps.s1.outcome == 'success'
+        env:
+          HC: ${{ secrets.HC_PING_URL }}
         run: |
-          if [ -z "${{ secrets.HC_PING_URL }}" ]; then
-            echo "未配置 HC_PING_URL，跳过"
-            exit 0
-          fi
-          code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 "${{ secrets.HC_PING_URL }}")
-          echo "healthchecks ping -> $code"
+          set +e
+          if [ -z "$HC" ]; then echo "未配置 HC_PING_URL，跳过"; exit 0; fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 "$HC")
+          echo "ping=$code"
           [ "$code" = "200" ] || exit 1
 
       # ---------- 抖动 ----------
