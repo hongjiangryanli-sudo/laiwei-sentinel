@@ -30,16 +30,35 @@ POST /grpc/public/laiwei.v1.PublicService/QueryStoreEarliestBookingDate
 
 ---
 
+## 架构：为什么需要云端来「按按钮」
+
+GitHub 内置的 `schedule` **实测不可用**：workflow 状态正常、手动触发正常，但连续三个预定时间点全部没有产生运行。社区同类记录是延迟数小时、全表漂移 10–160 分钟、排队任务被直接丢弃。
+
+所以真正的定时器放在自己的服务器上，GitHub 只负责执行：
+
+```
+云端 cron（北京 08–23 点，每 3 分钟）
+  → trigger.sh（随机延迟 0–100 秒）
+    → POST api.github.com/.../dispatches
+      → GitHub runner 执行 sentinel.py（单次采样，约 12 秒）
+        → 查到结果 → ping healthchecks + 必要时发邮件
+```
+
+出口 IP 仍然是 GitHub 的，云端只发一个几十字节的 API 调用。内置 `schedule` 保留为 15 分钟一次的兜底。
+
+---
+
 ## 运行节奏
 
 | 项 | 设置 |
 |---|---|
-| 时段 | 北京时间 **08:00–24:00**（UTC `0-15`），夜间 0–8 点不跑 |
-| 频率 | cron 每 5 分钟一次 job，job 内采样 2 次 → 有效间隔 **约 2.5 分钟** |
-| 抖动 | 两次采样之间随机等待 90–150 秒，避免形成机械节奏 |
-| 请求量 | 约 **384 次/天**（16 小时 × 12 job × 2 次） |
+| 时段 | 北京时间 **08:00–24:00**，夜间 0–8 点不扫号（但每小时 ping 一次心跳报活） |
+| 频率 | 云端 cron 每 3 分钟触发一次，实测间隔在 **80–260 秒**之间浮动 |
+| 抖动 | 每次触发前随机等待 0–100 秒，打散机械节奏 |
+| 单次耗时 | 约 **12 秒**（每次只采样 1 次，不叠加） |
+| 请求量 | 约 **320 次/天**（原方案 5400，降 94%） |
 
-> **关于 GitHub 的精度限制**：schedule 的最小粒度就是 5 分钟，写 `*/3` 会被静默忽略。而且 GitHub 官方文档明确说排队会有延迟、高负载时甚至丢轮，所以真实的采样间隔会在 5–20 分钟之间浮动，不会是精确的 3 分钟。这是用 GitHub Actions 换「零成本 + 出口 IP 天然分散」必须接受的代价。
+> 内置 `schedule` 的 `*/15` 只在云端触发器挂掉时兜底，走双采样。
 
 ---
 
@@ -64,13 +83,18 @@ POST /grpc/public/laiwei.v1.PublicService/QueryStoreEarliestBookingDate
 
 ### 1. Secrets
 
-仓库 Settings → Secrets and variables → Actions，添加三个：
+仓库 Settings → Secrets and variables → Actions，添加四个：
 
 | Name | 值 |
 |---|---|
 | `SMTP_USER` | `235449574@qq.com` |
 | `SMTP_PASS` | QQ 邮箱 SMTP 授权码（不是登录密码） |
 | `MAIL_TO` | `235449574@qq.com,yhqqkid@qq.com` |
+| `HC_PING_URL` | healthchecks.io 的 ping 地址 |
+
+> ⚠️ `gh secret set NAME -b -` 不是「从 stdin 读」，而是把值设成字面量 `-`。正确写法：`printf '%s' "$VAL" | gh secret set NAME`。
+
+心跳只在**真的查到结果**时才 ping。变红有两种含义：① 整条链路断了 ② 链路活着但接口查不通（IP 又被封）。查询失败时绝不能 ping —— 那正是「日志一片正常、实际早已瞎了」的成因。
 
 ### 2. 必须用公开仓库
 
@@ -122,19 +146,29 @@ SENTINEL_PROXY=http://127.0.0.1:7890 python sentinel.py --status
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | `403 permission_denied` | 客户端指纹过期 | 脚本会自动刷新 `X-Client-Version` 重试一次；仍失败说明平台又改版了 |
-| `code=000` / 超时 | 出口 IP 被拉黑（TCP 层就被丢） | 换出口，或设 `SENTINEL_PROXY` |
+| `code=000` / 超时 | 出口 IP 被拉黑（TCP 层就被丢） | GitHub runner 的 IP 是池化的，单次失败不用管；连续多轮都失败才算问题 |
 | 一直返回 `{}` | 店家确实没开放 | 不是故障。拿另一家店（如 NOVA `197793293273157924`）做阳性对照 |
-| 收到 GitHub 的 failure 邮件 | job 里两次采样都失败了 | 检查 Actions 日志；这是「监控瞎了」的信号 |
+| 没有新的 Actions 运行 | 云端触发器挂了 | `ssh` 上去看 `/opt/laiwei-sentinel/trigger.log`，`FAIL http=xxx` 说明 token 失效 |
+| healthchecks 变红 | 链路断，或查询持续失败 | 先看 Actions 有没有运行，再看运行日志里的 HTTP 状态 |
 
-**验证出口是否可用，绝不能拿 HAN 来试** —— 它本来就常年返回 `{}`，无法区分「真没位」和「数据被降级」。要用 NOVA 或 HAN 離れ 做阳性对照。
+**验证出口是否可用，绝不能拿 HAN 来试** —— 它本来就常年返回 `{}`，无法区分「真没位」和「数据被降级」。要用 NOVA 或 HAN 離れ 做阳性对照（手动触发时把 `positive_control` 设为 `true`）。
 
 ---
 
 ## 文件
 
 ```
-sentinel.py                 # 主逻辑（单文件，无第三方依赖除了 requests）
+sentinel.py                 # 主逻辑（单文件，只依赖 requests）
 laiwei_client.py            # laiwei-v1 签名算法（纯确定性，无密钥）
 state.json                  # 开/关状态，只在变化时提交
 .github/workflows/sentinel.yml
+```
+
+触发器不在本仓库，跑在自有服务器上：
+
+```
+/opt/laiwei-sentinel/trigger.sh   # 700，被 crontab 调用
+/opt/laiwei-sentinel/gh-token     # 600，fine-grained PAT（Actions: write）
+/opt/laiwei-sentinel/hc-url       # 600，healthchecks ping 地址
+/opt/laiwei-sentinel/trigger.log  # ok / FAIL http=xxx consecutive=N
 ```
