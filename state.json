@@ -1,6 +1,6 @@
 {
-  "date": null,
-  "last_alert_at": null,
+  "date": "2026-12-23",
+  "last_alert_at": "2026-12-19T08:31:01+08:00",
   "last_heartbeat_day": "2026-12-19",
-  "open": false
+  "open": true
 }
